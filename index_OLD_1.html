@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Кольцо с квадратами</title>
+<script src="https://cdn.jsdelivr.net/npm/pixi.js@8.6.6/dist/pixi.min.js"></script>
+<style>
+    body { margin: 0; font-family: sans-serif; background: #f4f4f4; }
+    #panel { padding: 10px; text-align: center; }
+    #panel input { width: 60px; padding: 4px; font-size: 16px; }
+    #panel button { padding: 5px 15px; font-size: 16px; cursor: pointer; }
+    #stage { display: flex; justify-content: center; }
+</style>
+</head>
+<body>
+<div id="panel">
+    <input type="number" id="nInput" min="3" max="10" value="6">
+    <button id="buildBtn">Построить</button>
+</div>
+<div id="stage"></div>
+
+<script>
+const TAU = Math.PI * 2;
+const CX = 400, CY = 300, R = 220;   // центр и радиус кольца
+
+async function main() {
+    const app = new PIXI.Application();
+    await app.init({ width: 800, height: 600, background: 0xffffff });
+    document.getElementById("stage").appendChild(app.canvas);
+
+    const ringLayer = new PIXI.Container();
+    const squareLayer = new PIXI.Container();
+    const runnerLayer = new PIXI.Container();
+    app.stage.addChild(ringLayer, squareLayer, runnerLayer);
+
+    let squares = [];
+    let busy = false; // блокируем клики, пока бегунок в пути
+
+    // ---- построение кольца с N квадратами ----
+    function buildRing(n) {
+        ringLayer.removeChildren();
+        squareLayer.removeChildren();
+        runnerLayer.removeChildren();
+        squares = [];
+        busy = false;
+
+        // пунктирное кольцо: 60 коротких отрезков с промежутками
+        const dashes = 60;
+        for (let i = 0; i < dashes; i++) {
+            const a0 = (i / dashes) * TAU;
+            const a1 = a0 + (TAU / dashes) * 0.6;
+            const g = new PIXI.Graphics();
+            g.moveTo(CX + R * Math.cos(a0), CY + R * Math.sin(a0));
+            g.lineTo(CX + R * Math.cos(a1), CY + R * Math.sin(a1));
+            g.stroke({ width: 3, color: 0x888888 });
+            ringLayer.addChild(g);
+        }
+
+        // N квадратов, равномерно по кольцу (первый — сверху)
+        for (let i = 0; i < n; i++) {
+            const a = (i / n) * TAU - Math.PI / 2;
+            const g = new PIXI.Graphics();
+            const s = 40;
+            g.rect(-s / 2, -s / 2, s, s)
+             .fill({ color: 0x3498db })
+             .stroke({ width: 2, color: 0x1f6f9f });
+            g.position.set(CX + R * Math.cos(a), CY + R * Math.sin(a));
+            g.eventMode = "static";
+            g.cursor = "pointer";
+            g.on("pointerdown", () => onSquareClick(i, a, g));
+            squareLayer.addChild(g);
+            squares.push({ i, a, g });
+        }
+    }
+
+    // ---- логирование на Python ----
+    function logClick(square) {
+        fetch("/log", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                square: square,
+                client_time: new Date().toISOString()
+            })
+        }).catch(e => console.error("Ошибка логирования:", e));
+    }
+
+    // ---- клик по квадрату ----
+    function onSquareClick(idx, startA, g) {
+        if (busy) return;
+        busy = true;
+        logClick(idx); // запись времени нажатия
+
+        // ближайший другой квадрат по часовой стрелке
+        let target = null;
+        for (const sq of squares) {
+            if (sq.i === idx) continue;
+            let da = sq.a - startA;
+            while (da <= 0) da += TAU;       // только по часовой
+            if (!target || da < target.da) target = { sq, da };
+        }
+        if (!target) { busy = false; return; }
+
+        // бегунок — маленький круг на кольце
+        const runner = new PIXI.Graphics();
+        runner.circle(0, 0, 10).fill({ color: 0xe74c3c });
+        runner.position.set(CX + R * Math.cos(startA), CY + R * Math.sin(startA));
+        runnerLayer.addChild(runner);
+
+        let traveled = 0;
+        const speed = 1.8; // радиан в секунду
+
+        const tick = (delta) => {
+            const dt = delta.deltaMS / 1000;
+            traveled += speed * dt;
+            const a = startA + Math.min(traveled, target.da);
+
+            runner.position.set(CX + R * Math.cos(a), CY + R * Math.sin(a));
+
+            if (traveled >= target.da) {
+                app.ticker.remove(tick);
+                runnerLayer.removeChildren();
+                // подсветка квадрата, к которому пришли
+                target.sq.g.tint = 0xff5555;
+                setTimeout(() => { target.sq.g.tint = 0xffffff; busy = false; }, 400);
+            }
+        };
+        app.ticker.add(tick);
+    }
+
+    // ---- кнопка «Построить» ----
+    document.getElementById("buildBtn").onclick = () => {
+        let n = parseInt(document.getElementById("nInput").value, 10);
+        if (isNaN(n) || n < 3) n = 3;
+        if (n > 10) n = 10;
+        document.getElementById("nInput").value = n;
+        buildRing(n);
+    };
+
+    buildRing(6); // стартовая отрисовка
+}
+
+main();
+</script>
+</body>
+</html>

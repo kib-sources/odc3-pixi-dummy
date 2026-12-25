@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Кольцо с квадратами</title>
+<script src="https://cdn.jsdelivr.net/npm/pixi.js@8.6.6/dist/pixi.min.js"></script>
+<style>
+    body { margin: 0; font-family: sans-serif; background: #f4f4f4; }
+    #panel { padding: 10px; text-align: center; }
+    #panel input { width: 60px; padding: 4px; font-size: 16px; }
+    #panel button { padding: 5px 15px; font-size: 16px; cursor: pointer; margin-left: 8px; }
+    #stage { display: flex; justify-content: center; position: relative; }
+
+    /* сообщение в центре кольца */
+    #mpk-message {
+        position: absolute;
+        top: 50%;
+        left: 50%;
+        transform: translate(-50%, -50%);
+        max-width: 340px;
+        background: rgba(20, 20, 30, 0.82);
+        color: #ffffff;
+        padding: 14px 22px;
+        border-radius: 10px;
+        font-size: 17px;
+        text-align: center;
+        opacity: 0;
+        transition: opacity 5s ease;      /* плавное исчезновение за 5 секунд */
+        pointer-events: none;
+        z-index: 10;
+    }
+    #mpk-message.visible {
+        opacity: 1;
+        transition: opacity 0.2s ease;    /* быстрое появление */
+    }
+</style>
+</head>
+<body>
+<div id="panel">
+    <input type="number" id="nInput" min="3" max="10" value="6">
+    <button id="buildBtn">Построить</button>
+    <button id="mpkBtn">Создать mpk ключи</button>
+</div>
+<div id="stage">
+    <div id="mpk-message"></div>
+</div>
+
+<script>
+const TAU = Math.PI * 2;
+const CX = 400, CY = 300, R = 220;   // центр и радиус кольца
+const YELLOW = 0xf1c40f, GREEN = 0x2ecc71;
+
+async function main() {
+    const app = new PIXI.Application();
+    await app.init({ width: 800, height: 600, background: 0xffffff });
+    document.getElementById("stage").appendChild(app.canvas);
+
+    const msgEl = document.getElementById("mpk-message");
+
+    const ringLayer = new PIXI.Container();
+    const squareLayer = new PIXI.Container();
+    const mpkLayer = new PIXI.Container();
+    const runnerLayer = new PIXI.Container();
+    app.stage.addChild(ringLayer, squareLayer, mpkLayer, runnerLayer);
+
+    let squares = [];
+    let busy = false; // блокируем все клики, пока идёт анимация
+
+    // ---- утилиты анимации ----
+    const easeInOut = t => t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+
+    function animate(durationMs, onUpdate) {
+        return new Promise(resolve => {
+            let elapsed = 0;
+            const tick = delta => {
+                elapsed += delta.deltaMS;
+                const t = Math.min(elapsed / durationMs, 1);
+                onUpdate(t);
+                if (t >= 1) { app.ticker.remove(tick); resolve(); }
+            };
+            app.ticker.add(tick);
+        });
+    }
+
+    function moveObj(g, from, to, dur) {
+        return animate(dur, t => {
+            const k = easeInOut(t);
+            g.position.set(from.x + (to.x - from.x) * k,
+                           from.y + (to.y - from.y) * k);
+        });
+    }
+
+    function moveAlongRing(g, a0, da, dur) {
+        return animate(dur, t => {
+            const a = a0 + da * easeInOut(t);
+            g.position.set(CX + R * Math.cos(a), CY + R * Math.sin(a));
+        });
+    }
+
+    // ---- построение кольца с N квадратами ----
+    function buildRing(n) {
+        ringLayer.removeChildren();
+        squareLayer.removeChildren();
+        mpkLayer.removeChildren();
+        runnerLayer.removeChildren();
+        squares = [];
+        busy = false;
+
+        const dashes = 60;
+        for (let i = 0; i < dashes; i++) {
+            const a0 = (i / dashes) * TAU;
+            const a1 = a0 + (TAU / dashes) * 0.6;
+            const g = new PIXI.Graphics();
+            g.moveTo(CX + R * Math.cos(a0), CY + R * Math.sin(a0));
+            g.lineTo(CX + R * Math.cos(a1), CY + R * Math.sin(a1));
+            g.stroke({ width: 3, color: 0x888888 });
+            ringLayer.addChild(g);
+        }
+
+        for (let i = 0; i < n; i++) {
+            const a = (i / n) * TAU - Math.PI / 2;
+            const g = new PIXI.Graphics();
+            const s = 40;
+            g.rect(-s / 2, -s / 2, s, s)
+             .fill({ color: 0x3498db })
+             .stroke({ width: 2, color: 0x1f6f9f });
+            g.position.set(CX + R * Math.cos(a), CY + R * Math.sin(a));
+            g.eventMode = "static";
+            g.cursor = "pointer";
+            g.on("pointerdown", () => onSquareClick(i, a, g));
+            squareLayer.addChild(g);
+            squares.push({ i, a, g });
+        }
+    }
+
+    // ---- логирование на Python ----
+    function logClick(square) {
+        fetch("/log", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                square: square,
+                client_time: new Date().toISOString()
+            })
+        }).catch(e => console.error("Ошибка логирования:", e));
+    }
+
+    // ---- клик по квадрату ----
+    function onSquareClick(idx, startA, g) {
+        if (busy) return;
+        busy = true;
+        logClick(idx);
+
+        let target = null;
+        for (const sq of squares) {
+            if (sq.i === idx) continue;
+            let da = sq.a - startA;
+            while (da <= 0) da += TAU;       // только по часовой
+            if (!target || da < target.da) target = { sq, da };
+        }
+        if (!target) { busy = false; return; }
+
+        const runner = new PIXI.Graphics();
+        runner.circle(0, 0, 10).fill({ color: 0xe74c3c });
+        runner.position.set(CX + R * Math.cos(startA), CY + R * Math.sin(startA));
+        runnerLayer.addChild(runner);
+
+        let traveled = 0;
+        const speed = 1.8;
+
+        const tick = delta => {
+            const dt = delta.deltaMS / 1000;
+            traveled += speed * dt;
+            const a = startA + Math.min(traveled, target.da);
+            runner.position.set(CX + R * Math.cos(a), CY + R * Math.sin(a));
+
+            if (traveled >= target.da) {
+                app.ticker.remove(tick);
+                runnerLayer.removeChildren();
+                target.sq.g.tint = 0xff5555;
+                setTimeout(() => { target.sq.g.tint = 0xffffff; busy = false; }, 400);
+            }
+        };
+        app.ticker.add(tick);
+    }
+
+    // ---- mpk-блоки ----
+    function createMpkBlocks() {
+        mpkLayer.removeChildren(); // старые удаляются, создаются новые
+
+        squares.forEach(sq => {
+            const off = R + 55;
+            const x = CX + off * Math.cos(sq.a);
+            const y = CY + off * Math.sin(sq.a);
+
+            const container = new PIXI.Container();
+            const bg = new PIXI.Graphics();
+            const w = 56, h = 30;
+            bg.rect(-w / 2, -h / 2, w, h)
+              .fill({ color: YELLOW })
+              .stroke({ width: 2, color: 0xb8950c });
+
+            const label = new PIXI.Text({
+                text: `mpk${sq.i + 1}`,
+                style: { fontFamily: "Arial", fontSize: 14, fill: 0x333333 }
+            });
+            label.anchor.set(0.5);
+
+            container.addChild(bg, label);
+            container.position.set(x, y);
+            container.eventMode = "static";
+            container.cursor = "pointer";
+            container.on("pointerdown", () => onMpkClick(container, bg, sq, { x, y }));
+
+            mpkLayer.addChild(container);
+        });
+    }
+
+    // перекраска фона mpk-блока (Graphics в v8 надо перерисовать)
+    function recolorMpk(bg, color, strokeColor) {
+        bg.clear();
+        bg.rect(-28, -15, 56, 30)
+          .fill({ color })
+          .stroke({ width: 2, color: strokeColor });
+    }
+
+    // сообщение в центре: появляется сразу, исчезает после возврата блока
+    function showMessage(text) {
+        msgEl.textContent = text;
+        msgEl.classList.add("visible");
+    }
+
+    function hideMessage() {
+        msgEl.classList.remove("visible"); // CSS плавно уводит opacity в 0 за 5 секунд
+    }
+
+    async function onMpkClick(container, bg, sq, home) {
+        if (busy) return;
+        busy = true;
+
+        showMessage(`Подпись mpk${sq.i + 1} блока всеми master серверами по кольцу изолированной сети`);
+
+        const squarePos = sq.g.position.clone();
+
+        // 1. идём к своему квадрату
+        await moveObj(container, container.position, squarePos, 400);
+        // 2. полный круг по кольцу по часовой стрелке (360°)
+        await moveAlongRing(container, sq.a, TAU, 1800);
+        // 3. возвращаемся на исходное место
+        await moveObj(container, squarePos, home, 400);
+
+        // 4. перекрашиваем жёлтый → зелёный и запускаем затухание надписи
+        recolorMpk(bg, GREEN, 0x1e8449);
+        hideMessage();
+        busy = false;
+    }
+
+    // ---- кнопки ----
+    document.getElementById("buildBtn").onclick = () => {
+        let n = parseInt(document.getElementById("nInput").value, 10);
+        if (isNaN(n) || n < 3) n = 3;
+        if (n > 10) n = 10;
+        document.getElementById("nInput").value = n;
+        buildRing(n);
+    };
+
+    document.getElementById("mpkBtn").onclick = () => {
+        if (!squares.length) return;
+        createMpkBlocks();
+    };
+
+    buildRing(6); // стартовая отрисовка
+}
+
+main();
+</script>
+</body>
+</html>

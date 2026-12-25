@@ -1,0 +1,832 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Кольцо с квадратами</title>
+<script src="https://cdn.jsdelivr.net/npm/pixi.js@8.6.6/dist/pixi.min.js"></script>
+<style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #f4f4f4; }
+    #panel { padding: 10px; text-align: center; }
+    #panel input { width: 60px; padding: 4px; font-size: 16px; }
+    #panel button { padding: 5px 15px; font-size: 16px; cursor: pointer; margin-left: 8px; }
+    #stage { position: relative; width: 100vw; }
+
+    /* сообщение в центре кольца */
+    #mpk-message {
+        position: absolute;
+        top: 50%;
+        left: 50%;
+        transform: translate(-50%, -50%);
+        max-width: 380px;
+        background: rgba(20, 20, 30, 0.82);
+        color: #ffffff;
+        padding: 14px 22px;
+        border-radius: 10px;
+        font-size: 17px;
+        text-align: center;
+        opacity: 0;
+        transition: opacity 5s ease;      /* плавное исчезновение за 5 секунд */
+        pointer-events: none;
+        z-index: 10;
+    }
+    #mpk-message.visible {
+        opacity: 1;
+        transition: opacity 0.2s ease;    /* быстрое появление */
+    }
+</style>
+</head>
+<body>
+<div id="panel">
+    <input type="number" id="nInput" min="3" max="10" value="6">
+    <button id="buildBtn">Построить</button>
+    <button id="mpkBtn">Создать mpk ключи</button>
+    <button id="bpkBtn">Создать bpk ключи</button>
+    <button id="walletBtn">создать кошелёк</button>
+    <button id="emitBtn">Эмиссия одной банкноты</button>
+</div>
+<div id="stage">
+    <div id="mpk-message"></div>
+</div>
+
+<script>
+const TAU = Math.PI * 2;
+const YELLOW = 0xf1c40f, GREEN = 0x2ecc71;
+const LIGHT_BLUE = 0x9fd0f5, BRIGHT_BLUE = 0x1e90ff;
+const AMOUNTS = [50, 100, 500, 1000, 5000];
+
+// ---- геометрия от размера окна ----
+function layout() {
+    const W = window.innerWidth;
+    const H = Math.max(window.innerHeight - 60, 400); // 60px — высота панели сверху
+
+    // поле «Кошельки» — треть ширины экрана, у правого края
+    const fieldW = Math.max(Math.floor(W / 3), 260);
+    const fieldX = W - fieldW - 10;
+    const fieldY = 10;
+    const fieldH = H;
+
+    // радиус кольца: влезть и по высоте, и до начала центральной зоны
+    const R = Math.max(Math.min(H / 2 - 60, (fieldX - 140) / 2 - 60), 100);
+    const CX = 60 + R + 40;
+    const CY = H / 2 + 20;
+
+    // прямоугольники 1 и 2 — в центре, между кольцом и полем
+    const rectW = 170, rectH = 70;
+    const midX = (CX + R + fieldX) / 2 - rectW / 2;
+    const RECT1 = { x: midX, y: CY - 110, w: rectW, h: rectH };
+    const RECT2 = { x: midX, y: CY + 40,  w: rectW, h: rectH };
+
+    return { W, H, CX, CY, R, RECT1, RECT2, fieldX, fieldY, fieldW, fieldH };
+}
+
+let L = layout();
+
+async function main() {
+    const app = new PIXI.Application();
+    await app.init({
+        width: window.innerWidth,
+        height: window.innerHeight,
+        background: 0xffffff,
+        resizeTo: window
+    });
+    document.getElementById("stage").appendChild(app.canvas);
+
+    const msgEl = document.getElementById("mpk-message");
+
+    const ringLayer = new PIXI.Container();
+    const squareLayer = new PIXI.Container();
+    const rectLayer = new PIXI.Container();
+    const fieldLayer = new PIXI.Container();
+    const walletsLayer = new PIXI.Container();
+    const banknoteLayer = new PIXI.Container();
+    const spkLayer = new PIXI.Container();
+    const bpkLayer = new PIXI.Container();
+    const mpkLayer = new PIXI.Container();
+    const runnerLayer = new PIXI.Container();
+    app.stage.addChild(ringLayer, squareLayer, rectLayer, fieldLayer, walletsLayer,
+                       banknoteLayer, spkLayer, bpkLayer, mpkLayer, runnerLayer);
+
+    // чтобы stage ловил pointermove/pointerup по всему экрану (для drag-and-drop)
+    app.stage.eventMode = "static";
+    app.stage.hitArea = app.screen;
+
+    let squares = [];
+    let mpks = [];
+    let bpks = [];
+    let wallets = [];
+    let banknotes = [];
+    let walletCount = 0;
+    let busy = false;
+    let drag = null;                                  // текущее перетаскивание
+    let lastClick = { time: 0, bn: null };            // для детекта двойного клика
+
+    const squarePos = i => {
+        const a = squares[i].a;
+        return { x: L.CX + L.R * Math.cos(a), y: L.CY + L.R * Math.sin(a) };
+    };
+
+    const home1 = () => ({ x: L.RECT1.x + L.RECT1.w / 2, y: L.RECT1.y - 25 });
+    const home2 = () => ({ x: L.RECT2.x + L.RECT2.w / 2, y: L.RECT2.y - 25 });
+    const homeOf = idx => idx === 0 ? home1() : home2();
+
+    // ---- утилиты анимации ----
+    const easeInOut = t => t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+
+    function animate(durationMs, onUpdate) {
+        return new Promise(resolve => {
+            let elapsed = 0;
+            const tick = delta => {
+                elapsed += delta.deltaMS;
+                const t = Math.min(elapsed / durationMs, 1);
+                onUpdate(t);
+                if (t >= 1) { app.ticker.remove(tick); resolve(); }
+            };
+            app.ticker.add(tick);
+        });
+    }
+
+    function moveObj(g, from, to, dur) {
+        return animate(dur, t => {
+            const k = easeInOut(t);
+            g.position.set(from.x + (to.x - from.x) * k,
+                           from.y + (to.y - from.y) * k);
+        });
+    }
+
+    function moveAlongRing(g, a0, da, dur) {
+        return animate(dur, t => {
+            const a = a0 + da * easeInOut(t);
+            g.position.set(L.CX + L.R * Math.cos(a), L.CY + L.R * Math.sin(a));
+        });
+    }
+
+    // «наезд» блока на точку и возврат на исходную позицию
+    async function stampBlock(container, home, target, dur = 300) {
+        await moveObj(container, container.position, target, dur);
+        await moveObj(container, target, home, dur);
+    }
+
+    // ---- универсальный блок с подписью ----
+    function makeBlock(text) {
+        const container = new PIXI.Container();
+        const bg = new PIXI.Graphics();
+        bg.rect(-28, -15, 56, 30)
+          .fill({ color: YELLOW })
+          .stroke({ width: 2, color: 0xb8950c });
+        const label = new PIXI.Text({
+            text,
+            style: { fontFamily: "Arial", fontSize: 14, fill: 0x333333 }
+        });
+        label.anchor.set(0.5);
+        container.addChild(bg, label);
+        return { container, bg };
+    }
+
+    function recolorBlock(bg, color, strokeColor) {
+        bg.clear();
+        bg.rect(-28, -15, 56, 30)
+          .fill({ color })
+          .stroke({ width: 2, color: strokeColor });
+    }
+
+    // ---- пунктирная рамка ----
+    function dashedRect(g, x, y, w, h) {
+        const dash = 12, gap = 8;
+        const side = (x0, y0, x1, y1) => {
+            const len = Math.hypot(x1 - x0, y1 - y0);
+            const ux = (x1 - x0) / len, uy = (y1 - y0) / len;
+            for (let d = 0; d + dash <= len; d += dash + gap) {
+                g.moveTo(x0 + ux * d, y0 + uy * d);
+                g.lineTo(x0 + ux * (d + dash), y0 + uy * (d + dash));
+            }
+        };
+        side(x, y, x + w, y);
+        side(x + w, y, x + w, y + h);
+        side(x + w, y + h, x, y + h);
+        side(x, y + h, x, y);
+        g.stroke({ width: 3, color: 0x888888 });
+    }
+
+    // ---- два прямоугольника в центре ----
+    function drawRects() {
+        rectLayer.removeChildren();
+        [L.RECT1, L.RECT2].forEach((r, idx) => {
+            const g = new PIXI.Graphics();
+            g.rect(r.x, r.y, r.w, r.h)
+             .fill({ color: 0xdcdcdc })
+             .stroke({ width: 2, color: 0x999999 });
+            const label = new PIXI.Text({
+                text: `Прямоугольник ${idx + 1}`,
+                style: { fontFamily: "Arial", fontSize: 13, fill: 0x666666 }
+            });
+            label.anchor.set(0.5);
+            label.position.set(r.x + r.w / 2, r.y + r.h / 2);
+            rectLayer.addChild(g, label);
+        });
+    }
+
+    // ---- поле «Кошельки» ----
+    function drawWalletField() {
+        fieldLayer.removeChildren();
+        const g = new PIXI.Graphics();
+        dashedRect(g, L.fieldX, L.fieldY, L.fieldW, L.fieldH);
+        fieldLayer.addChild(g);
+        const title = new PIXI.Text({
+            text: "Кошельки",
+            style: { fontFamily: "Arial", fontSize: 22, fontWeight: "bold", fill: 0x444444 }
+        });
+        title.anchor.set(0.5);
+        title.position.set(L.fieldX + L.fieldW / 2, L.fieldY + 30);
+        fieldLayer.addChild(title);
+    }
+
+    // позиция кошелька с номером idx (с 0): одна колонка, друг под другом
+    function walletRect(idx) {
+        const cellW = Math.max(L.fieldW - 150, 120);
+        const x = L.fieldX + 80;
+        const y = L.fieldY + 70 + idx * 80;
+        return { x, y, w: cellW, h: 60 };
+    }
+
+    // ---- построение кольца с N квадратами ----
+    function buildRing(n) {
+        ringLayer.removeChildren();
+        squareLayer.removeChildren();
+        mpkLayer.removeChildren();
+        bpkLayer.removeChildren();
+        spkLayer.removeChildren();
+        banknoteLayer.removeChildren();
+        runnerLayer.removeChildren();
+        squares = [];
+        mpks = [];
+        bpks = [];
+        wallets = [];
+        banknotes = [];
+        walletCount = 0;
+        drag = null;
+        busy = false;
+
+        const dashes = 60;
+        for (let i = 0; i < dashes; i++) {
+            const a0 = (i / dashes) * TAU;
+            const a1 = a0 + (TAU / dashes) * 0.6;
+            const g = new PIXI.Graphics();
+            g.moveTo(L.CX + L.R * Math.cos(a0), L.CY + L.R * Math.sin(a0));
+            g.lineTo(L.CX + L.R * Math.cos(a1), L.CY + L.R * Math.sin(a1));
+            g.stroke({ width: 3, color: 0x888888 });
+            ringLayer.addChild(g);
+        }
+
+        for (let i = 0; i < n; i++) {
+            const a = (i / n) * TAU - Math.PI / 2;
+            const g = new PIXI.Graphics();
+            const s = 40;
+            g.rect(-s / 2, -s / 2, s, s)
+             .fill({ color: 0x3498db })
+             .stroke({ width: 2, color: 0x1f6f9f });
+            g.position.set(L.CX + L.R * Math.cos(a), L.CY + L.R * Math.sin(a));
+            g.eventMode = "static";
+            g.cursor = "pointer";
+            g.on("pointerdown", () => onSquareClick(i, a, g));
+            squareLayer.addChild(g);
+            squares.push({ i, a, g });
+        }
+    }
+
+    // ---- логирование на Python ----
+    function logClick(square) {
+        fetch("/log", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                square: square,
+                client_time: new Date().toISOString()
+            })
+        }).catch(e => console.error("Ошибка логирования:", e));
+    }
+
+    // ---- клик по квадрату ----
+    function onSquareClick(idx, startA, g) {
+        if (busy) return;
+        busy = true;
+        logClick(idx);
+
+        let target = null;
+        for (const sq of squares) {
+            if (sq.i === idx) continue;
+            let da = sq.a - startA;
+            while (da <= 0) da += TAU;
+            if (!target || da < target.da) target = { sq, da };
+        }
+        if (!target) { busy = false; return; }
+
+        const runner = new PIXI.Graphics();
+        runner.circle(0, 0, 10).fill({ color: 0xe74c3c });
+        runner.position.set(L.CX + L.R * Math.cos(startA), L.CY + L.R * Math.sin(startA));
+        runnerLayer.addChild(runner);
+
+        let traveled = 0;
+        const speed = 1.8;
+
+        const tick = delta => {
+            const dt = delta.deltaMS / 1000;
+            traveled += speed * dt;
+            const a = startA + Math.min(traveled, target.da);
+            runner.position.set(L.CX + L.R * Math.cos(a), L.CY + L.R * Math.sin(a));
+
+            if (traveled >= target.da) {
+                app.ticker.remove(tick);
+                runnerLayer.removeChildren();
+                target.sq.g.tint = 0xff5555;
+                setTimeout(() => { target.sq.g.tint = 0xffffff; busy = false; }, 400);
+            }
+        };
+        app.ticker.add(tick);
+    }
+
+    // ---- mpk-блоки ----
+    function createMpkBlocks() {
+        mpkLayer.removeChildren();
+        mpks = [];
+
+        squares.forEach(sq => {
+            const off = L.R + 55;
+            const x = L.CX + off * Math.cos(sq.a);
+            const y = L.CY + off * Math.sin(sq.a);
+
+            const { container, bg } = makeBlock(`mpk${sq.i + 1}`);
+            container.position.set(x, y);
+            container.eventMode = "static";
+            container.cursor = "pointer";
+            container.on("pointerdown", () => onMpkClick(container, bg, sq, { x, y }));
+
+            mpkLayer.addChild(container);
+            mpks.push({ container, bg, home: { x, y }, signed: false });
+        });
+    }
+
+    function showMessage(text) {
+        msgEl.textContent = text;
+        msgEl.classList.add("visible");
+    }
+
+    function hideMessage() {
+        msgEl.classList.remove("visible");
+    }
+
+    function showTempMessage(text, ms = 5000) {
+        msgEl.textContent = text;
+        msgEl.style.transition = "opacity 0.3s ease";
+        msgEl.classList.add("visible");
+        setTimeout(() => {
+            msgEl.style.transition = "opacity 1s ease";
+            msgEl.classList.remove("visible");
+        }, ms);
+    }
+
+    async function onMpkClick(container, bg, sq, home) {
+        if (busy) return;
+        busy = true;
+
+        showMessage(`Подпись mpk${sq.i + 1} блока всеми master серверами по кольцу изолированной сети`);
+
+        const sp = { x: sq.g.position.x, y: sq.g.position.y };
+
+        await moveObj(container, container.position, sp, 400);
+        await moveAlongRing(container, sq.a, TAU, 1800);
+        await moveObj(container, sp, home, 400);
+
+        recolorBlock(bg, GREEN, 0x1e8449);
+        const idx = mpks.findIndex(m => m.container === container);
+        if (idx !== -1) mpks[idx].signed = true;
+        hideMessage();
+        busy = false;
+    }
+
+    // ---- bpk-блоки ----
+    function createBpkBlocks() {
+        bpkLayer.removeChildren();
+        bpks = [];
+
+        [[0, "bpk1"], [1, "bpk2"]].forEach(([rectIdx, name]) => {
+            const home = homeOf(rectIdx);
+            const { container, bg } = makeBlock(name);
+            container.position.set(home.x, home.y);
+            container.eventMode = "static";
+            container.cursor = "pointer";
+            container.on("pointerdown", () => onBpkClick(container, bg, rectIdx));
+
+            bpkLayer.addChild(container);
+            // bpks.push({ container, bg, rectIdx, home, signed: false });
+            bpks.push({ container, bg, rectIdx, home, signed: false, usedSlots: [] });
+
+        });
+    }
+
+    async function onBpkClick(container, bg, rectIdx) {
+        if (busy) return;
+
+        if (mpks.length === 0 || mpks.some(m => !m.signed)) {
+            showTempMessage("не все mpk подписаны");
+            return;
+        }
+
+        busy = true;
+        const n = squares.length;
+        const home = homeOf(rectIdx);
+
+        await moveObj(container, container.position, squarePos(0), 500);
+
+        for (let i = 0; i < n; i++) {
+            const m = mpks[i];
+            const here = container.position.clone();
+            await moveObj(m.container, m.container.position, here, 300);
+            await moveObj(m.container, here, m.home, 300);
+
+            const fromA = squares[i].a;
+            let da = squares[(i + 1) % n].a - fromA;
+            if (da <= 0) da += TAU;
+            await moveAlongRing(container, fromA, da, 600);
+        }
+
+        recolorBlock(bg, GREEN, 0x1e8449);
+        const bIdx = bpks.findIndex(b => b.container === container);
+        if (bIdx !== -1) bpks[bIdx].signed = true;
+
+        await moveObj(container, container.position, home, 500);
+        busy = false;
+    }
+
+    // ---- кошельки ----
+    async function createWallet() {
+        if (busy) return;
+
+        const signedBpks = bpks.filter(b => b.signed);
+        if (signedBpks.length === 0) {
+            showTempMessage("Нет ни одного подписанного bpk, нельзя создать кошелёк");
+            return;
+        }
+
+        busy = true;
+
+        walletCount++;
+        const num = walletCount;
+        const wr = walletRect(num - 1);
+
+        /* const wg = new PIXI.Graphics();
+        wg.rect(wr.x, wr.y, wr.w, wr.h)
+          .fill({ color: 0xdcdcdc })
+          .stroke({ width: 2, color: 0x999999 });
+        const wLabel = new PIXI.Text({
+            text: `кошелёк ${num}`,
+            style: { fontFamily: "Arial", fontSize: 14, fill: 0x555555 }
+        });
+        wLabel.anchor.set(0.5);
+        wLabel.position.set(wr.x + wr.w / 2, wr.y + wr.h / 2);
+        walletsLayer.addChild(wg, wLabel);
+        // */
+        const wg = new PIXI.Graphics();
+        wg.rect(wr.x, wr.y, wr.w, wr.h)
+          .fill({ color: 0xdcdcdc })
+          .stroke({ width: 2, color: 0x999999 });
+        const wLabel = new PIXI.Text({
+            text: `кошелёк ${num}`,
+            style: { fontFamily: "Arial", fontSize: 14, fill: 0x555555 }
+        });
+        wLabel.anchor.set(0.5);
+        wLabel.position.set(wr.x + wr.w / 2, wr.y + 14); // подпись вверху кошелька
+        walletsLayer.addChild(wg, wLabel);
+
+
+        const chosen = signedBpks[Math.floor(Math.random() * signedBpks.length)];
+        const spkPos = { x: chosen.home.x + 80, y: chosen.home.y };
+        const spk = makeBlock(`spk${num}`);
+        spk.container.position.set(spkPos.x, spkPos.y);
+        spkLayer.addChild(spk.container);
+
+        await moveObj(chosen.container, chosen.container.position, spkPos, 400);
+        recolorBlock(spk.bg, GREEN, 0x1e8449);
+        await moveObj(chosen.container, spkPos, chosen.home, 400);
+
+        const target = { x: wr.x - 40, y: wr.y + wr.h / 2 };
+        await moveObj(spk.container, spkPos, target, 600);
+
+        // wallets.push({ num, rect: wr, spk, spkHome: target });
+        wallets.push({ num, rect: wr, spk, spkHome: target, g: wg, label: wLabel, usedSlots: [] });
+
+
+        busy = false;
+    }
+
+    function walletAt(x, y) {
+        return wallets.find(w =>
+            x >= w.rect.x && x <= w.rect.x + w.rect.w &&
+            y >= w.rect.y && y <= w.rect.y + w.rect.h);
+    }
+
+        // первый незанятый номер слота
+    const nextFree = used => {
+        let k = 0;
+        while (used.includes(k)) k++;
+        return k;
+    };
+
+    // позиция слота внутри кошелька: две колонки, ряды вниз
+    function walletSlotPos(w, slot) {
+        const col = slot % 2, row = Math.floor(slot / 2);
+        const gapX = Math.min(90, w.rect.w - 80);
+        return {
+            x: w.rect.x + w.rect.w / 2 - gapX / 2 + col * gapX,
+            y: w.rect.y + 40 + row * 48
+        };
+    }
+
+    // увеличиваем высоту кошелька, если банкноты не влезают, и перерисовываем его
+    function growWallet(w, slot) {
+        const needed = 66 + Math.floor(slot / 2) * 48;
+        if (needed > w.rect.h) {
+            w.rect.h = needed;
+            w.g.clear();
+            w.g.rect(w.rect.x, w.rect.y, w.rect.w, w.rect.h)
+              .fill({ color: 0xdcdcdc })
+              .stroke({ width: 2, color: 0x999999 });
+            w.label.position.set(w.rect.x + w.rect.w / 2, w.rect.y + 14);
+        }
+    }
+
+    // освободить слот, который банкнота занимала раньше
+    function freeBanknoteSlot(bn) {
+        if (!bn.slot) return;
+        if (bn.slot.type === "emit") {
+            const b = bpks[bn.slot.idx];
+            if (b) b.usedSlots = b.usedSlots.filter(s => s !== bn.slot.slot);
+        } else if (bn.slot.type === "wallet") {
+            const w = wallets.find(x => x.num === bn.slot.idx);
+            if (w) w.usedSlots = w.usedSlots.filter(s => s !== bn.slot.slot);
+        }
+        bn.slot = null;
+    }
+
+
+
+    const walletCenter = w => ({ x: w.rect.x + w.rect.w / 2, y: w.rect.y + w.rect.h / 2 });
+
+    // ---- банкноты ----
+    function createBanknote(pos) {
+        const container = new PIXI.Container();
+        const bg = new PIXI.Graphics();
+        const w = 70, h = 44;
+        const label = new PIXI.Text({
+            text: "",
+            style: { fontFamily: "Arial", fontSize: 15, fontWeight: "bold", fill: 0x14304d }
+        });
+        label.anchor.set(0.5);
+        container.addChild(bg, label);
+
+        const bn = {
+            container, bg, label, w, h,
+            amount: AMOUNTS[Math.floor(Math.random() * AMOUNTS.length)],
+            lastOnline: 1,
+            status: "",
+            walletIdx: null   // null — ещё ни разу не была в кошельке
+        };
+        recolorBanknote(bn);
+        label.text = String(bn.amount);
+
+        container.position.set(pos.x, pos.y);
+        container.eventMode = "static";
+        container.cursor = "pointer";
+        container.on("pointerdown", e => onBanknoteDown(e, bn));
+        return bn;
+    }
+
+    function recolorBanknote(bn) {
+        bn.bg.clear();
+        bn.bg.rect(-bn.w / 2, -bn.h / 2, bn.w, bn.h)
+          .fill({ color: bn.lastOnline ? BRIGHT_BLUE : LIGHT_BLUE })
+          .stroke({ width: 2, color: 0x2b6f9e });
+    }
+
+    // ---- эмиссия ----
+    async function emitBanknote() {
+        if (busy) return;
+
+        const signed = bpks.filter(b => b.signed);
+        if (signed.length === 0) {
+            showTempMessage("Нет ни одного подписанного bpk, нельзя осуществлять эмиссию");
+            return;
+        }
+
+        /* busy = true;
+        const chosen = signed[Math.floor(Math.random() * signed.length)];
+        const pos = { x: chosen.home.x + 90, y: chosen.home.y };
+
+        const bn = createBanknote(pos);
+        banknoteLayer.addChild(bn.container);
+        banknotes.push(bn);
+        // */
+        busy = true;
+        const chosen = signed[Math.floor(Math.random() * signed.length)];
+
+        // свободный слот рядом с этим bpk: до 3 в ряд, дальше — ряд ниже
+        const slot = nextFree(chosen.usedSlots);
+        chosen.usedSlots.push(slot);
+        const pos = {
+            x: chosen.home.x + 90 + (slot % 3) * 85,
+            y: chosen.home.y + Math.floor(slot / 3) * 50
+        };
+
+        const bn = createBanknote(pos);
+        bn.slot = { type: "emit", idx: chosen.rectIdx, slot };
+        banknoteLayer.addChild(bn.container);
+        banknotes.push(bn);
+
+        // bpk наезжает на банкноту и отходит
+        await stampBlock(chosen.container, chosen.home, pos, 350);
+
+        bn.status = `bpk${chosen.rectIdx + 1}`;
+        busy = false;
+    }
+
+    // ---- drag-and-drop банкнот ----
+    function onBanknoteDown(e, bn) {
+        if (busy) return;
+        drag = {
+            bn,
+            offset: { x: bn.container.x - e.global.x, y: bn.container.y - e.global.y },
+            start: { x: e.global.x, y: e.global.y },
+            fromPos: bn.container.position.clone(),
+            moved: false
+        };
+    }
+
+    function onStageMove(e) {
+        if (!drag) return;
+        const dx = e.global.x - drag.start.x, dy = e.global.y - drag.start.y;
+        if (!drag.moved && Math.hypot(dx, dy) > 10) drag.moved = true;
+        if (drag.moved) {
+            drag.bn.container.position.set(e.global.x + drag.offset.x,
+                                           e.global.y + drag.offset.y);
+        }
+    }
+
+    function onStageUp() {
+        if (!drag) return;
+        const d = drag;
+        drag = null;
+        if (d.moved) dropBanknote(d);
+        else handleBanknoteClick(d.bn);
+    }
+
+    function handleBanknoteClick(bn) {
+        const now = Date.now();
+        if (lastClick.bn === bn && now - lastClick.time < 450) {
+            lastClick = { time: 0, bn: null };
+            if (bn.lastOnline === 0) wakeBanknote(bn);
+        } else {
+            lastClick = { time: now, bn };
+        }
+    }
+
+    // пробуждение банкноты двойным кликом
+    async function wakeBanknote(bn) {
+        if (busy) return;
+        const signed = bpks.filter(b => b.signed);
+        if (signed.length === 0) {
+            showTempMessage("Нет ни одного подписанного bpk, нельзя осуществлять эмиссию");
+            return;
+        }
+
+        busy = true;
+        const chosen = signed[Math.floor(Math.random() * signed.length)];
+        const pos = bn.container.position.clone();
+
+        await stampBlock(chosen.container, chosen.home, pos, 350);
+        bn.lastOnline = 1;
+        recolorBanknote(bn);
+        busy = false;
+    }
+
+    // перенос банкноты в кошелёк
+    async function dropBanknote(d) {
+        const bn = d.bn;
+        const w = walletAt(bn.container.x, bn.container.y);
+        if (!w) { bn.container.position.set(d.fromPos.x, d.fromPos.y); return; }
+
+        /* busy = true;
+        const center = walletCenter(w);
+        const firstTime = bn.walletIdx === null;
+        // */
+        busy = true;
+        const firstTime = bn.walletIdx === null;
+
+        // освобождаем прежний слот (у bpk или в другом кошельке)
+        freeBanknoteSlot(bn);
+
+        // занимаем свободный слот в новом кошельке и при необходимости растим его
+        const slot = nextFree(w.usedSlots);
+        w.usedSlots.push(slot);
+        growWallet(w, slot);
+        const target = walletSlotPos(w, slot);
+        bn.slot = { type: "wallet", idx: w.num, slot };
+
+        const center = target; // все штампы целятся в позицию банкноты
+
+        if (firstTime) {
+            // 1. фиксация внутри кошелька
+            await moveObj(bn.container, bn.container.position, center, 400);
+            bn.walletIdx = w.num;
+
+            // 2. bpk из поля status штампует
+            const bpkIdx = bn.status === "bpk1" ? 0 : 1;
+            const b = bpks[bpkIdx];
+            if (b) await stampBlock(b.container, b.home, center, 300);
+
+            // 3. spk кошелька штампует
+            await stampBlock(w.spk.container, w.spkHome, center, 300);
+
+            // 4. bpk штампует ещё раз
+            if (b) await stampBlock(b.container, b.home, center, 300);
+
+            // 5-6. статус и яркость
+            bn.status = `spk${w.num}`;
+            bn.lastOnline = 1;
+            recolorBanknote(bn);
+        } else {
+            // перенос из одного кошелька в другой
+            const oldNum = bn.walletIdx;
+            const oldWallet = wallets.find(x => x.num === oldNum);
+
+            bn.status = `spk${w.num}`;
+            bn.lastOnline = 0;
+            recolorBanknote(bn);
+
+            // 4. банкнота перемещается в новый кошелёк
+            await moveObj(bn.container, bn.container.position, center, 400);
+            bn.walletIdx = w.num;
+
+            // 5. наезжает spkA
+            if (oldWallet) await stampBlock(oldWallet.spk.container, oldWallet.spkHome, center, 300);
+            // 6. наезжает spkB
+            await stampBlock(w.spk.container, w.spkHome, center, 300);
+            // 7. повтор пункта 5 — снова spkA
+            if (oldWallet) await stampBlock(oldWallet.spk.container, oldWallet.spkHome, center, 300);
+        }
+
+        busy = false;
+    }
+
+    // ---- глобальные слушатели drag-and-drop ----
+    app.stage.on("pointermove", onStageMove);
+    app.stage.on("pointerup", onStageUp);
+    app.stage.on("pointerupoutside", onStageUp);
+
+    // ---- кнопки ----
+    document.getElementById("buildBtn").onclick = () => {
+        let n = parseInt(document.getElementById("nInput").value, 10);
+        if (isNaN(n) || n < 3) n = 3;
+        if (n > 10) n = 10;
+        document.getElementById("nInput").value = n;
+        redrawAll();
+    };
+
+    document.getElementById("mpkBtn").onclick = () => {
+        if (!squares.length) return;
+        createMpkBlocks();
+    };
+
+    document.getElementById("bpkBtn").onclick = () => {
+        if (!squares.length) return;
+        createBpkBlocks();
+    };
+
+    document.getElementById("walletBtn").onclick = () => {
+        if (!squares.length) return;
+        createWallet();
+    };
+
+    document.getElementById("emitBtn").onclick = () => {
+        if (!squares.length) return;
+        emitBanknote();
+    };
+
+    function redrawAll() {
+        L = layout();
+        drawRects();
+        drawWalletField();
+        buildRing(parseInt(document.getElementById("nInput").value, 10) || 6);
+    }
+
+    let resizeTimer = null;
+    window.addEventListener("resize", () => {
+        clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(redrawAll, 150);
+    });
+
+    redrawAll();
+}
+
+main();
+</script>
+</body>
+</html>
