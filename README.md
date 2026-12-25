@@ -1,5 +1,9 @@
 # odc3-pixi-dummy
 
+**Видео в 5 минут**: [2026-12-25_odcv3_dummy.mp4](docs/2026-12-25_odcv3_dummy.mp4)
+
+---
+
 Простенький завайбкоженный сервис на
 [pixi.js ](https://pixijs.com/3d/guides/getting-started/installation)
 сервис,
